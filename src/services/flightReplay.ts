@@ -240,7 +240,11 @@ export function buildReplay(rows: any[], nicknames: Record<string, string> = {})
     });
   }
   drones.sort((a, b) => a.start - b.start || a.id.localeCompare(b.id));
+  return assemble(drones);
+}
 
+// Windows + span + active time for an already-sorted drone list.
+function assemble(drones: ReplayDrone[]): Replay {
   const windows = drones.length ? buildWindows(drones) : [];
   const last = windows[windows.length - 1];
   return {
@@ -250,6 +254,126 @@ export function buildReplay(rows: any[], nicknames: Record<string, string> = {})
     end: last ? last.end : 0,
     activeMs: last ? last.offset + (last.end - last.start) : 0,
   };
+}
+
+// ---------------------------------------------------------------- ranges
+
+export type RangePreset = '1h' | '6h' | '12h' | '24h' | 'all';
+export const RANGE_PRESETS: RangePreset[] = ['1h', '6h', '12h', '24h', 'all'];
+const PRESET_MS: Record<Exclude<RangePreset, 'all'>, number> = {
+  '1h': 3_600_000, '6h': 6 * 3_600_000, '12h': 12 * 3_600_000, '24h': 24 * 3_600_000,
+};
+
+export type TimeRange = { from: number; to: number };
+
+export type DayBucket = {
+  // Local midnight (epoch ms) of the day.
+  dayStart: number;
+  // End of the range a day chip selects: the last ms before the next local
+  // midnight, or later when a flight that started this day runs past it.
+  dayEnd: number;
+  // e.g. "Nov 28" (year appended when the data spans more than one year).
+  label: string;
+  flights: number;
+  drones: number;
+};
+
+// First index with t >= time (points.length when none).
+function lowerBound(points: ReplayPoint[], time: number): number {
+  let lo = 0;
+  let hi = points.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid].t < time) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+// Only the points with fromMs <= t <= toMs; drones left with no points are
+// dropped and windows / activeMs are rebuilt. Drone ids, names and pilots are
+// kept, so colors (keyed on id) stay stable. The input is not mutated.
+export function clipReplay(data: Replay, fromMs: number, toMs: number): Replay {
+  const drones: ReplayDrone[] = [];
+  if (fromMs <= toMs) {
+    for (const d of data.drones) {
+      const a = lowerBound(d.points, fromMs);
+      const b = indexAt(d.points, toMs);
+      if (b < a) continue;
+      const points = d.points.slice(a, b + 1);
+      drones.push({ ...d, points, start: points[0].t, end: points[points.length - 1].t });
+    }
+  }
+  drones.sort((x, y) => x.start - y.start || x.id.localeCompare(y.id));
+  return assemble(drones);
+}
+
+// { from, to } for a preset, relative to the newest recorded point (data.end),
+// so a closed or paused deployment behaves like a live one. 'all' is the
+// full recorded span. `from` is not clamped to data.start.
+export function presetRange(data: Replay, preset: RangePreset): TimeRange {
+  if (preset === 'all') return { from: data.start, to: data.end };
+  return { from: data.end - PRESET_MS[preset], to: data.end };
+}
+
+function localMidnight(t: number): number {
+  const d = new Date(t);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+}
+
+// Next local midnight after the day starting at dayStart (DST-safe).
+function nextMidnight(dayStart: number): number {
+  const d = new Date(dayStart);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
+}
+
+function hasPointIn(points: ReplayPoint[], from: number, to: number): boolean {
+  const i = lowerBound(points, from);
+  return i < points.length && points[i].t <= to;
+}
+
+// One bucket per local calendar day that has flights, oldest first. A flight
+// window is counted once, toward the day it starts on, even when it runs past
+// midnight. `drones` counts distinct drones flying in that day's windows.
+export function dayBuckets(data: Replay): DayBucket[] {
+  const byDay = new Map<number, { flights: number; end: number; ids: Set<string> }>();
+  for (const w of data.windows) {
+    const day = localMidnight(w.start);
+    let b = byDay.get(day);
+    if (!b) { b = { flights: 0, end: nextMidnight(day) - 1, ids: new Set() }; byDay.set(day, b); }
+    b.flights++;
+    if (w.end > b.end) b.end = w.end;
+    for (const d of data.drones) if (hasPointIn(d.points, w.start, w.end)) b.ids.add(d.id);
+  }
+  const days = [...byDay.keys()].sort((a, b) => a - b);
+  const multiYear = days.length > 0
+    && new Date(days[0]).getFullYear() !== new Date(days[days.length - 1]).getFullYear();
+  return days.map(dayStart => {
+    const b = byDay.get(dayStart)!;
+    const label = fmtDay(dayStart) + (multiYear ? ` ${new Date(dayStart).getFullYear()}` : '');
+    return { dayStart, dayEnd: b.end, label, flights: b.flights, drones: b.ids.size };
+  });
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+// "Nov 28" in local time.
+export function fmtDay(t: number): string {
+  const d = new Date(t);
+  return `${MONTHS[d.getMonth()]} ${d.getDate()}`;
+}
+
+// "2:05 PM" in local time.
+export function fmtClock12(t: number): string {
+  const d = new Date(t);
+  const h = d.getHours();
+  return `${h % 12 === 0 ? 12 : h % 12}:${String(d.getMinutes()).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`;
+}
+
+// "Nov 28 2:00 PM → 6:00 PM", or with both days when they differ.
+export function fmtSpan(from: number, to: number): string {
+  const sameDay = localMidnight(from) === localMidnight(to);
+  return `${fmtDay(from)} ${fmtClock12(from)} → ${sameDay ? '' : `${fmtDay(to)} `}${fmtClock12(to)}`;
 }
 
 // ---------------------------------------------------------------- timeline

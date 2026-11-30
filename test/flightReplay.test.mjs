@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   normTs, buildReplay, toRealTime, toProgress, windowIndexAt, frameAt,
   trailUpTo, fullTrail, boundsOf, fmtElapsed, autoSpeedIndex,
+  clipReplay, dayBuckets, presetRange, fmtSpan, fmtClock12,
   MERGE_GAP_MS, MIN_WINDOW_MS, HOLD_GAP_MS,
 } from '../src/services/flightReplay.ts';
 
@@ -253,4 +254,138 @@ test('autoSpeedIndex picks the slowest speed fitting ~40 s', () => {
   assert.equal(autoSpeedIndex(5 * 60_000), 2);      // 300 s / 10 = 30 s
   assert.equal(autoSpeedIndex(20 * 60_000), 3);     // 1200 s / 30 = 40 s
   assert.equal(autoSpeedIndex(10 * 3_600_000), 6);  // capped at 300x
+});
+
+// ---------------------------------------------------------------- ranges
+
+const H = 3_600_000;
+
+test('clipReplay keeps from <= t <= to inclusively and rebuilds windows', () => {
+  // A: 0..10 s, B: 1000..1020 s (two windows).
+  const r = buildReplay([row('A', 0, 11), row('B', 1000, 21)]);
+  const c = clipReplay(r, sec(5), sec(1010));
+  assert.deepEqual(c.drones.map(d => d.id), ['A', 'B']);
+  const [a, b] = c.drones;
+  assert.equal(a.points[0].t, sec(5));                 // from inclusive
+  assert.equal(a.points.length, 6);                    // 5..10
+  assert.equal(b.points[b.points.length - 1].t, sec(1010)); // to inclusive
+  assert.equal(b.points.length, 11);                   // 1000..1010
+  assert.equal(a.start, sec(5));
+  assert.equal(b.end, sec(1010));
+  assert.equal(c.windows.length, 2);
+  assert.deepEqual(c.windows[0], { start: sec(5), end: sec(10), offset: 0 });
+  assert.deepEqual(c.windows[1], { start: sec(1000), end: sec(1010), offset: 5_000 });
+  assert.equal(c.activeMs, 15_000);
+  assert.equal(c.start, sec(5));
+  assert.equal(c.end, sec(1010));
+  // Just past a point excludes it.
+  const ex = clipReplay(r, sec(5) + 1, sec(10) - 1);
+  assert.deepEqual(ex.drones[0].points.map(p => p.t), [6, 7, 8, 9].map(sec));
+});
+
+test('clipReplay drops drones entirely outside and keeps ids, names, pilots', () => {
+  const r = buildReplay([
+    row('A', 0, 11, 1, { nickname: 'Alpha', op_lat: 48.9, op_lon: -123.2 }),
+    row('B', 1000, 21),
+  ]);
+  const c = clipReplay(r, sec(-100), sec(500));
+  assert.deepEqual(c.drones.map(d => d.id), ['A']);
+  assert.equal(c.drones[0].name, 'Alpha');
+  assert.deepEqual(c.drones[0].pilot, [-123.2, 48.9]);
+  assert.equal(c.windows.length, 1);
+  assert.equal(c.activeMs, 10_000);
+  // A range in the gap between points has nothing.
+  assert.equal(clipReplay(r, sec(10.5), sec(10.9)).drones.length, 0);
+});
+
+test('clipReplay does not mutate its input', () => {
+  const r = buildReplay([row('A', 0, 11), row('B', 1000, 21)]);
+  const snapshot = JSON.stringify(r);
+  const c = clipReplay(r, sec(3), sec(1005));
+  assert.equal(JSON.stringify(r), snapshot);
+  assert.notEqual(c.drones[0], r.drones[0]);
+  assert.notEqual(c.drones[0].points, r.drones[0].points);
+});
+
+test('clipReplay empty results are safe', () => {
+  const r = buildReplay([row('A', 0, 11)]);
+  const empty = { drones: [], windows: [], start: 0, end: 0, activeMs: 0 };
+  assert.deepEqual(clipReplay(r, sec(100), sec(200)), empty);
+  assert.deepEqual(clipReplay(r, sec(10), sec(0)), empty);   // inverted range
+  assert.deepEqual(clipReplay(buildReplay([]), 0, Date.now()), empty);
+  assert.equal(toRealTime(empty.windows, 5), 0);
+});
+
+test('round trip: clipping to the full span reproduces the original', () => {
+  const r = buildReplay([
+    row('A', 0, 11), row('B', 1000, 21),
+    { uas_id: 'S', last_lat: 49.3, last_lon: -122.9, last_seen: sec(5000) }, // single point, min window
+  ]);
+  const all = presetRange(r, 'all');
+  const c = clipReplay(r, all.from, all.to);
+  assert.deepEqual(c.windows, r.windows);
+  assert.equal(c.activeMs, r.activeMs);
+  assert.equal(c.start, r.start);
+  assert.equal(c.end, r.end);
+  assert.deepEqual(c.drones, r.drones);
+});
+
+test('presetRange is relative to data.end; all is the full span', () => {
+  const r = buildReplay([row('A', 0, 11), row('B', 30 * 3600, 11)]);
+  assert.equal(r.end, sec(30 * 3600 + 10));
+  for (const [p, h] of [['1h', 1], ['6h', 6], ['12h', 12], ['24h', 24]]) {
+    assert.deepEqual(presetRange(r, p), { from: r.end - h * H, to: r.end }, p);
+  }
+  assert.deepEqual(presetRange(r, 'all'), { from: r.start, to: r.end });
+  // 24h relative to the newest point drops the flight 30 h earlier.
+  const last24 = presetRange(r, '24h');
+  assert.deepEqual(clipReplay(r, last24.from, last24.to).drones.map(d => d.id), ['B']);
+});
+
+// Local-time helpers so the day tests hold in any TZ the suite runs in.
+const local = (y, mo, d, h = 0, mi = 0) => new Date(y, mo, d, h, mi).getTime();
+function pathRow(uas, startMs, n, stepMs = 1000) {
+  return {
+    uas_id: uas,
+    path: Array.from({ length: n }, (_, i) => ({ lat: 49 + i * 0.0001, lon: -123, ts: startMs + i * stepMs })),
+  };
+}
+
+test('dayBuckets groups flight windows by local day with flight and drone counts', () => {
+  const r = buildReplay([
+    pathRow('A', local(2026, 10, 27, 9), 60),            // Nov 27 flight 1
+    pathRow('B', local(2026, 10, 27, 9, 0) + 5000, 30),  // same window as A
+    pathRow('A', local(2026, 10, 27, 15), 60),           // Nov 27 flight 2
+    pathRow('C', local(2026, 10, 28, 10), 60),           // Nov 28
+  ]);
+  const b = dayBuckets(r);
+  assert.deepEqual(b.map(x => x.label), ['Nov 27', 'Nov 28']);
+  assert.equal(b[0].dayStart, local(2026, 10, 27));
+  assert.equal(b[0].flights, 2);
+  assert.equal(b[0].drones, 2);
+  assert.equal(b[0].dayEnd, local(2026, 10, 28) - 1);
+  assert.equal(b[1].flights, 1);
+  assert.equal(b[1].drones, 1);
+  assert.deepEqual(dayBuckets(buildReplay([])), []);
+});
+
+test('dayBuckets: a window crossing midnight counts once, toward its start day', () => {
+  // 23:58 → 00:03, one point every 10 s: one continuous window.
+  const start = local(2026, 10, 28, 23, 58);
+  const r = buildReplay([pathRow('M', start, 31, 10_000), pathRow('N', local(2026, 10, 29, 12), 10)]);
+  assert.equal(r.windows.length, 2);
+  const b = dayBuckets(r);
+  assert.deepEqual(b.map(x => [x.label, x.flights, x.drones]), [['Nov 28', 1, 1], ['Nov 29', 1, 1]]);
+  // The day chip's range reaches the end of the flight past midnight.
+  assert.equal(b[0].dayEnd, start + 300_000);
+  const c = clipReplay(r, b[0].dayStart, b[0].dayEnd);
+  assert.deepEqual(c.drones.map(d => d.id), ['M']);
+  assert.equal(c.drones[0].points.length, 31);
+});
+
+test('range labels', () => {
+  assert.equal(fmtClock12(local(2026, 10, 28, 0, 5)), '12:05 AM');
+  assert.equal(fmtClock12(local(2026, 10, 28, 14, 0)), '2:00 PM');
+  assert.equal(fmtSpan(local(2026, 10, 28, 14), local(2026, 10, 28, 18)), 'Nov 28 2:00 PM → 6:00 PM');
+  assert.equal(fmtSpan(local(2026, 10, 28, 22), local(2026, 10, 29, 2)), 'Nov 28 10:00 PM → Nov 29 2:00 AM');
 });
