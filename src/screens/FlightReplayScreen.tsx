@@ -8,9 +8,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View, Text, StyleSheet, TouchableOpacity, Platform, ActivityIndicator, ScrollView,
-  PanResponder, AccessibilityActionEvent,
+  PanResponder, AccessibilityActionEvent, Modal, Pressable,
 } from 'react-native';
 import MapboxGL from '@rnmapbox/maps';
+import DateTimePicker, { DateTimePickerAndroid } from '@react-native-community/datetimepicker';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useNavigation, useRoute } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
@@ -22,8 +23,9 @@ import { fmtAgl, fmtSpeed } from '../utils/units';
 import {
   buildReplay, frameAt, trailUpTo, fullTrail, boundsOf, fmtElapsed, toRealTime,
   windowIndexAt, autoSpeedIndex, SPEEDS,
+  clipReplay, dayBuckets, presetRange, fmtDay, fmtSpan, RANGE_PRESETS,
 } from '../services/flightReplay';
-import type { Frame, FlightWindow, ReplayDrone } from '../services/flightReplay';
+import type { Frame, FlightWindow, ReplayDrone, Replay, DayBucket, RangePreset } from '../services/flightReplay';
 
 const MONO = Platform.OS === 'ios' ? 'Courier New' : 'monospace';
 const TICK_MS = 100;
@@ -37,8 +39,37 @@ const SINGLE_POINT_ZOOM = 16;
 const CHROME_BG = 'rgba(10,14,26,0.85)';
 const PILOT_COLOR = '#FFD600';
 
+// Recordings longer than this get the range control even on event deployments.
+const RANGE_MIN_SPAN_MS = 3_600_000;
+
 type FC = { type: 'FeatureCollection'; features: any[] };
 const fc = (features: any[]): FC => ({ type: 'FeatureCollection', features });
+
+// The user's range choice. Presets and days are stored symbolically so a
+// reload (new data.end) re-resolves them.
+type RangeSel =
+  | { kind: 'preset'; preset: RangePreset }
+  | { kind: 'day'; dayStart: number }
+  | { kind: 'custom'; from: number; to: number };
+
+function resolveRange(sel: RangeSel, data: Replay, days: DayBucket[]): { from: number; to: number } {
+  if (sel.kind === 'preset') return presetRange(data, sel.preset);
+  if (sel.kind === 'day') {
+    const b = days.find(d => d.dayStart === sel.dayStart);
+    if (b) return { from: b.dayStart, to: b.dayEnd };
+    // Day no longer in the data (after a reload): its calendar day, empty.
+    return { from: sel.dayStart, to: sel.dayStart + 24 * 3_600_000 - 1 };
+  }
+  return { from: sel.from, to: sel.to };
+}
+
+const PRESET_LABEL: Record<RangePreset, string> = { '1h': 'LAST 1H', '6h': 'LAST 6H', '12h': 'LAST 12H', '24h': 'LAST 24H', all: 'ALL' };
+
+function rangeLabel(sel: RangeSel): string {
+  if (sel.kind === 'preset') return PRESET_LABEL[sel.preset];
+  if (sel.kind === 'day') return fmtDay(sel.dayStart).toUpperCase();
+  return fmtSpan(sel.from, sel.to).toUpperCase();
+}
 
 export default function FlightReplayScreen() {
   const colors = useTheme();
@@ -47,6 +78,7 @@ export default function FlightReplayScreen() {
   const route = useRoute<any>();
   const deploymentId: string | undefined = route.params?.deploymentId;
   const depName: string = route.params?.name || '';
+  const depMode: string | undefined = route.params?.mode;
   const [mapLayer, toggleMapLayer] = useMapLayer();
   const satellite = mapLayer === 'satellite';
   const nicknames = useDroneStore(st => st.nicknamesByUasId);
@@ -77,7 +109,31 @@ export default function FlightReplayScreen() {
 
   useEffect(() => { void load(); }, [load]);
 
-  const replay = useMemo(() => buildReplay(rows || [], nicknames), [rows, nicknames]);
+  // Everything that was fetched. The time range only clips this locally;
+  // changing it never refetches (the reload button does).
+  const fullReplay = useMemo(() => buildReplay(rows || [], nicknames), [rows, nicknames]);
+
+  // ---------------------------------------------------------------- range
+  // Shown for continuous deployments, or when the recording spans > 1 h.
+  // Short event deployments keep the plain UI (always the full span).
+  const showRange = depMode === 'continuous' || fullReplay.end - fullReplay.start > RANGE_MIN_SPAN_MS;
+  // null = the default: last 24 h of recorded data for continuous, else ALL.
+  const [rangeSel, setRangeSel] = useState<RangeSel | null>(null);
+  const [rangeOpen, setRangeOpen] = useState(false);
+  const sel: RangeSel = showRange
+    ? rangeSel ?? { kind: 'preset', preset: depMode === 'continuous' ? '24h' : 'all' }
+    : { kind: 'preset', preset: 'all' };
+  const days = useMemo(() => (showRange ? dayBuckets(fullReplay) : []), [showRange, fullReplay]);
+  const { from: rangeFrom, to: rangeTo } = resolveRange(sel, fullReplay, days);
+  const rangeNarrowed = fullReplay.drones.length > 0 && (rangeFrom > fullReplay.start || rangeTo < fullReplay.end);
+
+  // Memoized on the numeric bounds, so the 10 Hz playback tick never re-clips.
+  const replay = useMemo(
+    () => (rangeNarrowed ? clipReplay(fullReplay, rangeFrom, rangeTo) : fullReplay),
+    [fullReplay, rangeNarrowed, rangeFrom, rangeTo],
+  );
+  const replayRef = useRef(replay);
+  replayRef.current = replay;
   const { drones, windows, activeMs } = replay;
   const colorOf = useMemo(() => {
     const m: Record<string, string> = {};
@@ -96,17 +152,26 @@ export default function FlightReplayScreen() {
   const activeMsRef = useRef(0);
   activeMsRef.current = activeMs;
 
-  // Fresh data: rewind, auto-pick a speed that fits ~40 s, and autoplay.
-  // Keyed on rows (not replay) so a nickname update doesn't rewind.
+  // Fresh data or a new range: rewind, pause, auto-pick a speed that fits
+  // ~40 s, and autoplay. Keyed on rows + the numeric range (not replay) so a
+  // nickname update doesn't rewind; replayRef holds this render's clip.
   useEffect(() => {
     if (!rows) return;
-    const r = buildReplay(rows);
+    const r = replayRef.current;
+    const present = new Set(r.drones.map(d => d.id));
     progressRef.current = 0;
     setProgress(0);
+    setPlaying(false);
     setSpeedIdx(autoSpeedIndex(r.activeMs));
     setPlaying(r.drones.length > 0);
-    setSelectedId(prev => (prev && r.drones.some(d => d.id === prev) ? prev : null));
-  }, [rows]);
+    setSelectedId(prev => (prev && present.has(prev) ? prev : null));
+    // Keep hide toggles only for drones still in the range.
+    setHidden(h => {
+      const next: Record<string, boolean> = {};
+      for (const id of Object.keys(h)) if (h[id] && present.has(id)) next[id] = true;
+      return next;
+    });
+  }, [rows, rangeFrom, rangeTo]);
 
   useEffect(() => {
     if (!playing || scrubbing) return;
@@ -183,7 +248,7 @@ export default function FlightReplayScreen() {
   const [mapReady, setMapReady] = useState(false);
   const [topH, setTopH] = useState(0);
   const [panelH, setPanelH] = useState(0);
-  const fittedForRows = useRef<any[] | null>(null);
+  const fittedFor = useRef<{ rows: any[]; from: number; to: number } | null>(null);
 
   const padding = useMemo(() => ({
     paddingTop: topH + 24,
@@ -211,18 +276,27 @@ export default function FlightReplayScreen() {
     }
   }, [visibleDrones, drones, padding]);
 
-  // Fit once per load, after the map and both overlays have measured.
+  // Fit once per load and once per range change, after the map and both
+  // overlays have measured. The first fit is instant; range changes animate.
   useEffect(() => {
     if (!mapReady || !rows || drones.length === 0 || panelH === 0 || topH === 0) return;
-    if (fittedForRows.current === rows) return;
-    fittedForRows.current = rows;
-    fitAll(0);
-  }, [mapReady, rows, drones.length, panelH, topH, fitAll]);
+    const f = fittedFor.current;
+    if (f && f.rows === rows && f.from === rangeFrom && f.to === rangeTo) return;
+    const firstFit = !f || f.rows !== rows;
+    fittedFor.current = { rows, from: rangeFrom, to: rangeTo };
+    fitAll(firstFit ? 0 : 800);
+  }, [mapReady, rows, rangeFrom, rangeTo, drones.length, panelH, topH, fitAll]);
 
+  // From the full data, so an empty range still opens on the right area.
   const initialCenter = useMemo(() => {
-    const b = boundsOf(drones);
+    const b = boundsOf(fullReplay.drones);
     return b ? [(b.minLon + b.maxLon) / 2, (b.minLat + b.maxLat) / 2] : null;
-  }, [drones]);
+  }, [fullReplay.drones]);
+
+  const applyRange = useCallback((next: RangeSel) => {
+    setRangeSel(next);
+    setRangeOpen(false);
+  }, []);
 
   const selectDrone = useCallback((id: string) => {
     if (selectedId === id) { setSelectedId(null); return; }
@@ -308,21 +382,55 @@ export default function FlightReplayScreen() {
   const title = drones.length
     ? `REPLAY · ${drones.length} DRONE${drones.length === 1 ? '' : 'S'} · ${windows.length} FLIGHT${windows.length === 1 ? '' : 'S'}`
     : 'REPLAY';
+  // With the range control the subtitle also shows the span actually loaded
+  // into playback (the clipped data, not the requested range).
+  const rangeActive = showRange && fullReplay.drones.length > 0;
+  const spanText = rangeActive ? (drones.length ? fmtSpan(replay.start, replay.end) : 'no flights in range') : '';
+  const subtitle = [depName, spanText].filter(Boolean).join(' · ');
+  const label = rangeLabel(sel);
 
   const topBar = (
     <View
       style={[s.topBar, { paddingTop: insets.top + 8, paddingLeft: insets.left + 10, paddingRight: insets.right + 10 }]}
       onLayout={e => setTopH(e.nativeEvent.layout.height)}
     >
-      <ChromeButton icon="chevron-back" label="Back" onPress={() => navigation.goBack()} />
-      <View style={s.titleBox}>
-        <Text style={s.title} numberOfLines={1}>{title}</Text>
-        {!!depName && <Text style={s.subtitle} numberOfLines={1}>{depName}</Text>}
+      <View style={s.topRow}>
+        <ChromeButton icon="chevron-back" label="Back" onPress={() => navigation.goBack()} />
+        <View style={s.titleBox}>
+          <Text style={s.title} numberOfLines={1}>{title}</Text>
+          {!!subtitle && <Text style={s.subtitle} numberOfLines={1}>{subtitle}</Text>}
+        </View>
+        {drones.length > 0 && <ChromeButton icon="scan-outline" label="Fit all flights" onPress={() => fitAll()} />}
+        <ChromeButton icon="refresh" label="Reload flight data" onPress={() => { void load(); }} disabled={loading} />
+        <MapLayerToggle layer={mapLayer} onToggle={toggleMapLayer} />
       </View>
-      {drones.length > 0 && <ChromeButton icon="scan-outline" label="Fit all flights" onPress={() => fitAll()} />}
-      <ChromeButton icon="refresh" label="Reload flight data" onPress={() => { void load(); }} disabled={loading} />
-      <MapLayerToggle layer={mapLayer} onToggle={toggleMapLayer} />
+      {rangeActive && (
+        <TouchableOpacity
+          style={[s.rangeBtn, rangeNarrowed && { borderColor: colors.cyan }]}
+          onPress={() => setRangeOpen(true)}
+          accessibilityRole="button"
+          accessibilityLabel={`Time range: ${label}${rangeNarrowed ? ', filtered' : ''}. Tap to change.`}
+        >
+          <Ionicons name="time-outline" size={18} color={rangeNarrowed ? colors.cyan : '#e2e8f0'} />
+          <Text style={s.rangeBtnCaption}>RANGE</Text>
+          <Text style={[s.rangeBtnLabel, rangeNarrowed && { color: colors.cyan }]} numberOfLines={1}>{label}</Text>
+          {rangeNarrowed && <View style={[s.rangeDot, { backgroundColor: colors.cyan }]} />}
+          <Ionicons name="chevron-down" size={16} color="#94a3b8" />
+        </TouchableOpacity>
+      )}
     </View>
+  );
+
+  const rangeSheet = rangeActive && (
+    <RangeSheet
+      visible={rangeOpen}
+      data={fullReplay}
+      days={days}
+      sel={sel}
+      current={{ from: rangeFrom, to: rangeTo }}
+      onApply={applyRange}
+      onCancel={() => setRangeOpen(false)}
+    />
   );
 
   if (loading && !rows) {
@@ -353,7 +461,9 @@ export default function FlightReplayScreen() {
     );
   }
 
-  if (drones.length === 0) {
+  // Generic empty state only when nothing was recorded at all; an empty
+  // range keeps the map, range button and panel (below).
+  if (fullReplay.drones.length === 0) {
     return (
       <View style={s.page}>
         {topBar}
@@ -439,6 +549,25 @@ export default function FlightReplayScreen() {
         style={[s.panel, { paddingBottom: insets.bottom + 10, paddingLeft: insets.left + 14, paddingRight: insets.right + 14 }]}
         onLayout={e => setPanelH(e.nativeEvent.layout.height)}
       >
+        {drones.length === 0 ? (
+          <View style={s.emptyRange}>
+            <Ionicons name="time-outline" size={28} color={colors.textMuted} />
+            <Text style={s.stateText}>NO FLIGHTS IN THIS RANGE</Text>
+            <Text style={s.stateHint}>{label} has no recorded positions.</Text>
+            <View style={s.emptyRangeActions}>
+              <TouchableOpacity style={s.retryBtn} onPress={() => setRangeOpen(true)} accessibilityRole="button">
+                <Text style={s.retryText}>CHANGE RANGE</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[s.retryBtn, s.secondaryBtn]}
+                onPress={() => applyRange({ kind: 'preset', preset: 'all' })}
+                accessibilityRole="button"
+              >
+                <Text style={[s.retryText, { color: colors.cyan }]}>SHOW ALL</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        ) : (<>
         {selected && (
           <Readout drone={selected} frame={frames[selected.id]} color={colorOf[selected.id]} onClose={() => setSelectedId(null)} />
         )}
@@ -513,7 +642,9 @@ export default function FlightReplayScreen() {
             );
           })}
         </ScrollView>
+        </>)}
       </View>
+      {rangeSheet}
     </View>
   );
 }
@@ -572,6 +703,203 @@ function Readout({ drone, frame, color, onClose }: { drone: ReplayDrone; frame: 
         <Ionicons name="close" size={20} color={colors.textDim} />
       </TouchableOpacity>
     </View>
+  );
+}
+
+type RangeSheetProps = {
+  visible: boolean;
+  data: Replay;
+  days: DayBucket[];
+  sel: RangeSel;
+  current: { from: number; to: number };
+  onApply: (sel: RangeSel) => void;
+  onCancel: () => void;
+};
+
+// Bottom sheet: presets and day chips apply on tap; the custom FROM / TO
+// pair applies with APPLY. Custom times are clamped to the recorded span and
+// FROM must be before TO. Pickers mirror DeploymentsScreen: Android chains
+// the imperative date then time dialogs; iOS uses the datetime spinner.
+function RangeSheet({ visible, data, days, sel, current, onApply, onCancel }: RangeSheetProps) {
+  const colors = useTheme();
+  const s = styles(colors);
+  const insets = useSafeAreaInsets();
+  const clamp = useCallback((t: number) => Math.min(data.end, Math.max(data.start, t)), [data.start, data.end]);
+  const [from, setFrom] = useState(() => clamp(current.from));
+  const [to, setTo] = useState(() => clamp(current.to));
+  const [iosEditing, setIosEditing] = useState<'from' | 'to' | null>(null);
+  const [iosDraft, setIosDraft] = useState(new Date());
+
+  // Re-seed the custom fields from the active range each time it opens.
+  useEffect(() => {
+    if (!visible) return;
+    setFrom(clamp(current.from));
+    setTo(clamp(current.to));
+    setIosEditing(null);
+  }, [visible]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const minDate = new Date(data.start);
+  const maxDate = new Date(data.end);
+  // TO covers its whole minute, FROM starts on it.
+  const commit = (which: 'from' | 'to', d: Date) => {
+    const v = new Date(d);
+    if (which === 'to') v.setSeconds(59, 999);
+    else v.setSeconds(0, 0);
+    (which === 'from' ? setFrom : setTo)(clamp(v.getTime()));
+  };
+
+  const openPicker = (which: 'from' | 'to') => {
+    const value = new Date(which === 'from' ? from : to);
+    if (Platform.OS === 'ios') {
+      setIosDraft(value);
+      setIosEditing(which);
+      return;
+    }
+    DateTimePickerAndroid.open({
+      value,
+      minimumDate: minDate,
+      maximumDate: maxDate,
+      mode: 'date',
+      onChange: (event, date) => {
+        if (event.type !== 'set' || !date) return;
+        const withTime = new Date(date);
+        withTime.setHours(value.getHours(), value.getMinutes(), 0, 0);
+        DateTimePickerAndroid.open({
+          value: withTime,
+          mode: 'time',
+          is24Hour: false,
+          onChange: (evt2, time) => {
+            if (evt2.type !== 'set' || !time) return;
+            const combined = new Date(date);
+            combined.setHours(time.getHours(), time.getMinutes(), 0, 0);
+            commit(which, combined);
+          },
+        });
+      },
+    });
+  };
+
+  const valid = from < to;
+  const fmtField = (t: number) => `${fmtDay(t)} ${new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
+
+  return (
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={onCancel}>
+      <View style={s.sheetBackdrop}>
+        <Pressable style={StyleSheet.absoluteFill} onPress={onCancel} accessibilityRole="button" accessibilityLabel="Close range picker" />
+        <View style={[s.sheet, { paddingBottom: insets.bottom + 12, paddingLeft: insets.left + 16, paddingRight: insets.right + 16 }]}>
+          <View style={s.sheetHeader}>
+            <Text style={s.sheetTitle}>REPLAY RANGE</Text>
+            <TouchableOpacity style={s.readoutClose} onPress={onCancel} accessibilityRole="button" accessibilityLabel="Cancel">
+              <Ionicons name="close" size={22} color={colors.textDim} />
+            </TouchableOpacity>
+          </View>
+
+          <Text style={s.sheetSection}>RELATIVE TO LAST DETECTION</Text>
+          <View style={s.presetRow}>
+            {RANGE_PRESETS.map(p => {
+              const active = sel.kind === 'preset' && sel.preset === p;
+              return (
+                <TouchableOpacity
+                  key={p}
+                  style={[s.presetChip, active && s.chipActive]}
+                  onPress={() => onApply({ kind: 'preset', preset: p })}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  accessibilityLabel={PRESET_LABEL[p]}
+                >
+                  <Text style={[s.presetText, active && { color: '#000' }]}>{p === 'all' ? 'ALL' : p.toUpperCase()}</Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+
+          {days.length > 0 && (
+            <>
+              <Text style={s.sheetSection}>DAY</Text>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.dayRow}>
+                {days.map(d => {
+                  const active = sel.kind === 'day' && sel.dayStart === d.dayStart;
+                  const text = `${d.label} · ${d.flights} flight${d.flights === 1 ? '' : 's'}`;
+                  return (
+                    <TouchableOpacity
+                      key={d.dayStart}
+                      style={[s.dayChip, active && s.chipActive]}
+                      onPress={() => onApply({ kind: 'day', dayStart: d.dayStart })}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      accessibilityLabel={`${text}, ${d.drones} drone${d.drones === 1 ? '' : 's'}`}
+                    >
+                      <Text style={[s.dayText, active && { color: '#000' }]}>{text}</Text>
+                      <Text style={[s.daySub, active && { color: '#000' }]}>{d.drones} drone{d.drones === 1 ? '' : 's'}</Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
+            </>
+          )}
+
+          <Text style={s.sheetSection}>CUSTOM</Text>
+          {Platform.OS === 'ios' && iosEditing ? (
+            <View>
+              <Text style={s.fieldCaption}>{iosEditing === 'from' ? 'FROM' : 'TO'}</Text>
+              <DateTimePicker
+                value={iosDraft}
+                mode="datetime"
+                display="spinner"
+                minimumDate={minDate}
+                maximumDate={maxDate}
+                onChange={(_, d) => { if (d) setIosDraft(d); }}
+                textColor={colors.text}
+              />
+              <View style={s.sheetActions}>
+                <TouchableOpacity style={[s.sheetBtn, s.sheetBtnGhost]} onPress={() => setIosEditing(null)} accessibilityRole="button">
+                  <Text style={[s.sheetBtnText, { color: colors.textMuted }]}>BACK</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[s.sheetBtn, s.sheetBtnGhost, { borderColor: colors.cyan }]}
+                  onPress={() => { commit(iosEditing, iosDraft); setIosEditing(null); }}
+                  accessibilityRole="button"
+                >
+                  <Text style={[s.sheetBtnText, { color: colors.cyan }]}>SET {iosEditing === 'from' ? 'FROM' : 'TO'}</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          ) : (
+            <>
+              <View style={s.fieldRow}>
+                {(['from', 'to'] as const).map(which => (
+                  <TouchableOpacity
+                    key={which}
+                    style={s.field}
+                    onPress={() => openPicker(which)}
+                    accessibilityRole="button"
+                    accessibilityLabel={`${which === 'from' ? 'From' : 'To'} ${fmtField(which === 'from' ? from : to)}. Tap to change.`}
+                  >
+                    <Text style={s.fieldCaption}>{which === 'from' ? 'FROM' : 'TO'}</Text>
+                    <Text style={s.fieldValue} numberOfLines={1}>{fmtField(which === 'from' ? from : to)}</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+              {!valid && <Text style={[s.stateHint, { color: colors.amber, textAlign: 'left' }]}>FROM must be before TO.</Text>}
+              <View style={s.sheetActions}>
+                <TouchableOpacity style={[s.sheetBtn, s.sheetBtnGhost]} onPress={onCancel} accessibilityRole="button">
+                  <Text style={[s.sheetBtnText, { color: colors.textMuted }]}>CANCEL</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[s.sheetBtn, { backgroundColor: colors.cyan }, !valid && { opacity: 0.4 }]}
+                  onPress={() => onApply({ kind: 'custom', from, to })}
+                  disabled={!valid}
+                  accessibilityRole="button"
+                  accessibilityState={{ disabled: !valid }}
+                >
+                  <Text style={[s.sheetBtnText, { color: '#000' }]}>APPLY</Text>
+                </TouchableOpacity>
+              </View>
+            </>
+          )}
+        </View>
+      </View>
+    </Modal>
   );
 }
 
@@ -664,9 +992,56 @@ const styles = (c: ReturnType<typeof useTheme>) => StyleSheet.create({
 
   topBar: {
     position: 'absolute', top: 0, left: 0, right: 0,
-    flexDirection: 'row', alignItems: 'center', gap: 8, paddingBottom: 8,
+    gap: 8, paddingBottom: 8,
     backgroundColor: CHROME_BG,
   },
+  topRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  rangeBtn: {
+    flexDirection: 'row', alignItems: 'center', gap: 8, alignSelf: 'flex-start', maxWidth: '100%',
+    minHeight: 44, paddingHorizontal: 12, borderRadius: 10, borderWidth: 1, borderColor: c.border2,
+    backgroundColor: CHROME_BG,
+  },
+  rangeBtnCaption: { color: '#94a3b8', fontSize: 10, fontWeight: '700', letterSpacing: 1.5, fontFamily: MONO },
+  rangeBtnLabel: { color: '#e2e8f0', fontSize: 12, fontWeight: '700', letterSpacing: 1, fontFamily: MONO, flexShrink: 1 },
+  rangeDot: { width: 8, height: 8, borderRadius: 4 },
+
+  emptyRange: { alignItems: 'center', gap: 6, paddingVertical: 8 },
+  emptyRangeActions: { flexDirection: 'row', gap: 10 },
+  secondaryBtn: { backgroundColor: 'transparent', borderWidth: 1, borderColor: c.cyan },
+
+  sheetBackdrop: { flex: 1, justifyContent: 'flex-end', backgroundColor: 'rgba(0,0,0,0.5)' },
+  sheet: {
+    backgroundColor: c.surface, borderTopLeftRadius: 16, borderTopRightRadius: 16,
+    borderTopWidth: 1, borderColor: c.border, paddingTop: 8,
+  },
+  sheetHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  sheetTitle: { color: c.text, fontSize: 13, fontWeight: '700', letterSpacing: 2, fontFamily: MONO },
+  sheetSection: { color: c.textMuted, fontSize: 10, fontWeight: '700', letterSpacing: 2, fontFamily: MONO, marginTop: 12, marginBottom: 6 },
+  presetRow: { flexDirection: 'row', gap: 8 },
+  presetChip: {
+    flex: 1, minHeight: 48, borderRadius: 10, borderWidth: 1.5, borderColor: c.border,
+    backgroundColor: c.surface2, alignItems: 'center', justifyContent: 'center',
+  },
+  presetText: { color: c.text, fontSize: 13, fontWeight: '700', fontFamily: MONO },
+  chipActive: { backgroundColor: c.cyan, borderColor: c.cyan },
+  dayRow: { gap: 8, paddingRight: 8 },
+  dayChip: {
+    minHeight: 52, paddingHorizontal: 14, borderRadius: 10, borderWidth: 1.5, borderColor: c.border,
+    backgroundColor: c.surface2, justifyContent: 'center',
+  },
+  dayText: { color: c.text, fontSize: 13, fontWeight: '700', fontFamily: MONO },
+  daySub: { color: c.textDim, fontSize: 10, fontFamily: MONO, marginTop: 2 },
+  fieldRow: { flexDirection: 'row', gap: 8 },
+  field: {
+    flex: 1, minHeight: 56, borderRadius: 10, borderWidth: 1, borderColor: c.border2,
+    backgroundColor: c.surface2, paddingHorizontal: 12, justifyContent: 'center',
+  },
+  fieldCaption: { color: c.textMuted, fontSize: 10, fontWeight: '700', letterSpacing: 1.5, fontFamily: MONO },
+  fieldValue: { color: c.text, fontSize: 13, fontWeight: '600', fontFamily: MONO, marginTop: 2 },
+  sheetActions: { flexDirection: 'row', gap: 10, marginTop: 12 },
+  sheetBtn: { flex: 1, minHeight: 52, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
+  sheetBtnGhost: { borderWidth: 1, borderColor: c.border2 },
+  sheetBtnText: { fontSize: 13, fontWeight: '700', letterSpacing: 2, fontFamily: MONO },
   titleBox: { flex: 1, minWidth: 0 },
   title: { color: '#e2e8f0', fontSize: 11, fontWeight: '700', letterSpacing: 1.5, fontFamily: MONO },
   subtitle: { color: '#94a3b8', fontSize: 10, marginTop: 2, fontFamily: MONO },

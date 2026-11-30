@@ -339,7 +339,7 @@ export default function DeploymentsScreen() {
   };
 
   const openReplay = (dep: any) => {
-    navigation.navigate('FlightReplay', { deploymentId: dep.id, name: dep.name });
+    navigation.navigate('FlightReplay', { deploymentId: dep.id, name: dep.name, mode: dep.mode });
   };
 
   // Flight Replay entry: every non-scheduled card, regardless of role (it's
