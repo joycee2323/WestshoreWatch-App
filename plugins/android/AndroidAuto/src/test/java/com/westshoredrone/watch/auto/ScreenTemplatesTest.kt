@@ -82,6 +82,35 @@ class ScreenTemplatesTest {
         assertEquals(6, t.itemList!!.items.size)
     }
 
+    // Play Auto App Quality VI-1: no phone call-to-action on the car screen.
+    @Test fun list_signedOut_isStaticNotice_withNoActions_andNoPhoneInstruction() {
+        controller.setFeedStatusForTest(FeedStatus.SIGNED_OUT)
+        val t = DroneListScreen(carContext, controller).onGetTemplate() as MessageTemplate
+        assertEquals("Account required", t.title.toString())
+        assertTrue(t.actions.isEmpty())
+        val text = "${t.title} ${t.message}".lowercase()
+        for (banned in listOf("phone", "try again", "open ", "tap ")) {
+            assertFalse("signed-out text mentions '$banned': $text", text.contains(banned))
+        }
+    }
+
+    @Test fun list_signedIn_afterRevoke_returnsToList() {
+        controller.setFeedStatusForTest(FeedStatus.SIGNED_OUT)
+        val screen = DroneListScreen(carContext, controller)
+        assertTrue(screen.onGetTemplate() is MessageTemplate)
+        controller.setFeedStatusForTest(FeedStatus.CONNECTED)
+        assertTrue(screen.onGetTemplate() is PlaceListMapTemplate)
+    }
+
+    // The permission prompt opens on the phone: parked-only (ParkedOnlyOnClickListener).
+    @Test fun list_allowLocationAction_isParkedOnly() {
+        controller.ingestForTest(emptyList())
+        val t = DroneListScreen(carContext, controller).onGetTemplate() as PlaceListMapTemplate
+        val action = t.actionStrip!!.actions.single()
+        assertEquals("Allow location", action.title.toString())
+        assertTrue(action.onClickDelegate!!.isParkedOnly)
+    }
+
     @Test fun detail_pane_hasFourRowsAndBothNavigateActions() {
         controller.originOverride = origin
         controller.ingestForTest(listOf(obs("A", 100.0, op = true)))

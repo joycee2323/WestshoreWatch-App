@@ -33,15 +33,22 @@ or the release notes for reviewers when you submit the release that adds Android
 > captured on the Android Auto Desktop Head Unit with simulated drones. It shows the list with
 > live drones, a drone landing and being removed, the detail pane, and the navigate actions.
 >
-> Sign-in: the car app uses the phone app's account. Please sign in on the phone first with
-> the test account in App access, then open Westshore Watch in Android Auto.
+> Sign-in: the car app uses the account of the Westshore Watch app on the same device. Sign
+> in to the Westshore Watch app with the test account in App access before connecting to
+> Android Auto. The car screen never asks the driver to use the phone: when no account is
+> signed in it shows a static notice ("Account required ... Sign-in is done in the Westshore
+> Watch app.") with no buttons, and it switches to the live drone list by itself within
+> about 10 seconds of sign-in. The only action that opens anything on the phone, "Allow
+> location" (the system location permission prompt), works only while parked and tells the
+> user to look at the phone only when it's safe.
 >
 > [Recording: link or attachment name, e.g. `westshore-watch-android-auto-review.mp4`]
 
 Short version, for fields with a small character limit:
 
 > POI app: live Remote ID drone and operator positions (safety-relevant locations) with
-> navigation to them. Sign in on the phone first (App access). With no drones near the test
+> navigation to them. Sign in to the app with the App access account before connecting; the
+> car screen never asks for phone use (signed out = static notice, no buttons). With no drones near the test
 > account's sensors you'll see the empty state "No drones detected", which is expected. A DHU
 > recording with simulated drones is attached.
 
@@ -51,12 +58,13 @@ Short version, for fields with a small character limit:
 
 Add to *Policy → App content → App access* (keep the existing reviewer credentials):
 
-> **Android Auto:** the car app uses the phone app's sign-in. Before opening Westshore Watch
-> in Android Auto, open the Westshore Watch phone app, sign in with the credentials above,
-> and allow location when asked (used to show distance and direction to each drone). Then
-> connect to Android Auto (car or Desktop Head Unit) and open Westshore Watch from the
-> launcher. If the car screen says "Sign in on your phone", sign in on the phone and tap
-> "Try again".
+> **Android Auto:** the car app uses the Westshore Watch app's sign-in. Before connecting to
+> Android Auto, sign in to the Westshore Watch app with the credentials above and allow
+> location when asked (used to show distance and direction to each drone). Then connect to
+> Android Auto (car or Desktop Head Unit) and open Westshore Watch from the launcher. If
+> the app was not signed in, the car screen shows "Account required" with no buttons; it
+> needs no action on the car screen and changes to the live drone list automatically within
+> about 10 seconds after you sign in to the app (do this before driving / while parked).
 
 ---
 
