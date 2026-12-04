@@ -79,7 +79,7 @@ class AutoFeed(
         client.connectionPool.evictAll()
     }
 
-    /** Called when a user asks to retry (e.g. after signing in on the phone). */
+    /** Reconnect now (pull-to-refresh on the list). Signed-out recovery is automatic: see SIGNED_OUT_RECHECK_MS. */
     fun retryNow() {
         if (!running) return
         if (status == FeedStatus.CONNECTED) return
