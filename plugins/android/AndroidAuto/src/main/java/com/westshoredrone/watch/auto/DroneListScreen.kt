@@ -18,6 +18,7 @@ import androidx.car.app.model.DistanceSpan
 import androidx.car.app.model.ForegroundCarColorSpan
 import androidx.car.app.model.ItemList
 import androidx.car.app.model.MessageTemplate
+import androidx.car.app.model.ParkedOnlyOnClickListener
 import androidx.car.app.model.Metadata
 import androidx.car.app.model.Place
 import androidx.car.app.model.PlaceListMapTemplate
@@ -203,13 +204,19 @@ class DroneListScreen(
     private fun actionStrip(): ActionStrip? {
         if (controller.hasLocationPermission()) return null
         return ActionStrip.Builder().addAction(
-            Action.Builder().setTitle("Allow location").setOnClickListener {
-                carContext.requestPermissions(
-                    listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
-                ) { granted, _ ->
-                    if (granted.isNotEmpty()) controller.onLocationPermissionChanged()
-                }
-            }.build(),
+            // The permission prompt opens on the phone, so: parked only (the host
+            // shows its own "only while parked" notice when driving), and tell the
+            // user to look at the phone only when it's safe (Play quality VI-1).
+            Action.Builder().setTitle("Allow location").setOnClickListener(
+                ParkedOnlyOnClickListener.create {
+                    CarToast.makeText(carContext, PHONE_PROMPT_TOAST, CarToast.LENGTH_LONG).show()
+                    carContext.requestPermissions(
+                        listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
+                    ) { granted, _ ->
+                        if (granted.isNotEmpty()) controller.onLocationPermissionChanged()
+                    }
+                },
+            ).build(),
         ).build()
     }
 
@@ -218,20 +225,20 @@ class DroneListScreen(
         main.post { CarToast.makeText(carContext, msg, CarToast.LENGTH_LONG).show() }
     }
 
+    /**
+     * Signed-out (or session revoked). Play Auto App Quality VI-1 / Car App
+     * Library ParkedOnlyOnClickListener: the car screen must not send the driver
+     * to the phone. So: a static notice, no actions, no "open your phone"
+     * wording. AutoFeed re-checks the token every 10 s and the list replaces
+     * this screen by itself once the phone app is signed in.
+     */
     // setTitle/setHeaderAction are deprecated in favour of setHeader(Header), but
     // setHeader needs Car API 7 and we support hosts from API 5 (minCarApiLevel).
     @Suppress("DEPRECATION")
     private fun signedOutTemplate(): Template =
-        MessageTemplate.Builder(
-            "Open Westshore Watch on your phone and sign in to see live drones here.",
-        )
-            .setTitle("Sign in on your phone")
+        MessageTemplate.Builder(SIGNED_OUT_MESSAGE)
+            .setTitle(SIGNED_OUT_TITLE)
             .setHeaderAction(Action.APP_ICON)
-            .addAction(
-                Action.Builder().setTitle("Try again").setOnClickListener {
-                    controller.retryFeed()
-                }.build(),
-            )
             .build()
 
     private fun rowLimit(): Int {
@@ -265,5 +272,13 @@ class DroneListScreen(
         private const val DEFAULT_ROW_LIMIT = 6
         private const val MAX_ROWS = 12
         private const val NEW_HIGHLIGHT_MS = 30_000L
+
+        internal const val SIGNED_OUT_TITLE = "Account required"
+        internal const val SIGNED_OUT_MESSAGE =
+            "A Westshore Watch account is required to show live drones. " +
+                "Sign-in is done in the Westshore Watch app. " +
+                "Live drones appear here automatically after sign-in."
+        internal const val PHONE_PROMPT_TOAST =
+            "Location permission request sent to your phone. Only look at your phone when it's safe."
     }
 }

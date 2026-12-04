@@ -104,6 +104,12 @@ class AutoController(context: Context) : DefaultLifecycleObserver {
 
     fun retryFeed() = feed.retryNow()
 
+    /** Test seam: force a feed status (e.g. SIGNED_OUT) as if AutoFeed reported it. */
+    internal fun setFeedStatusForTest(s: FeedStatus) {
+        feedStatus = s
+        if (s == FeedStatus.SIGNED_OUT) hasInitialData = true
+    }
+
     /** Test seam: feed observations as if they came from the backend/local feeds. */
     internal fun ingestForTest(obs: List<DroneObservation>) = ingest(obs)
 

@@ -139,4 +139,4 @@ Android Auto* with the review notes and App access text from `play-review-notes.
 2. **Release host allowlist** (box above). Documented approach, unproven on a device.
 3. **Play review / category fit** (PC-1) and empty state (PF-1). The review kit addresses both.
 4. **Location with the phone app closed and not scanning** may be withheld. Fails safe.
-5. **expo-secure-store coupling** for the native JWT read. Fails safe to "Sign in on your phone".
+5. **expo-secure-store coupling** for the native JWT read. Fails safe to the "Account required" notice.

@@ -80,9 +80,14 @@ The car code lives outside `android/` so that a future `expo prebuild --clean` c
   "· Location off").
 * Header refresh button (user refresh, which never counts against quota).
 * "Allow location" action when phone location permission is missing. It opens the
-  phone permission prompt via `CarContext.requestPermissions`.
-* Signed out / token rejected: `MessageTemplate` "Sign in on your phone", with a
-  "Try again" action.
+  phone permission prompt via `CarContext.requestPermissions`, wrapped in
+  `ParkedOnlyOnClickListener` (while driving the host shows its own "only while parked"
+  notice) and toasts "...Only look at your phone when it's safe." (Play quality VI-1).
+* Signed out / token rejected: `MessageTemplate` titled "Account required" ("A Westshore
+  Watch account is required to show live drones. Sign-in is done in the Westshore Watch
+  app. Live drones appear here automatically after sign-in.") with **no actions** and no
+  "open your phone" wording (Play Auto App Quality VI-1, flagged by Play 2026-12-02).
+  AutoFeed re-checks the token every 10 s and the list replaces it automatically.
 
 **Detail (`PaneTemplate`)**, title = drone name. Rows: Position (distance, direction, seen
 age / signal lost), Altitude · speed · heading, Operator (distance, or "Not broadcast"),
@@ -233,7 +238,7 @@ a fixed point in Brook Park, OH (41.3984, -81.8046). With the Brook Park fallbac
 distances are from Brook Park to wherever the map thinks you are. Grant location for
 meaningful distances.
 
-**Signed out?** The car shows "Sign in on your phone" and no list, simulator or not. Sign in first.
+**Signed out?** The car shows "Account required" and no list, simulator or not. Sign in first.
 
 Unit tests: `plugins/android/AndroidAuto/src/testDebug/…/SimScenariosTest.kt` (runs in
 `:app:testDebugUnitTest`) checks each generator deterministically (seeded) and drives `landing`
@@ -251,10 +256,10 @@ drones"); the scenario to use is given in brackets.
 - [ ] App appears in the Android Auto launcher with the Westshore icon and name.
 - [ ] First open with the phone app **killed** (swipe away): the list loads within ~4 s
       (DR-2/DR-3: ≤ 10 s). This proves the JWT is read without JS.
-- [ ] Sign out on the phone, then open the car app: "Sign in on your phone". Sign in on
-      the phone. Within ~10 s, or after "Try again", the list appears.
-- [ ] Expired token (or revoke the session server-side): the car shows "Sign in on your
-      phone", not a crash or an empty list.
+- [ ] Sign out on the phone, then open the car app: "Account required" notice, no buttons.
+      Sign in on the phone. Within ~10 s the list appears with no car-screen action.
+- [ ] Expired token (or revoke the session server-side): the car shows "Account required",
+      not a crash or an empty list.
 
 **Main list**
 - [ ] No drones: "No drones detected · Live feed connected".
