@@ -15,6 +15,9 @@ struct WSWOdidResult {
     var hasLocation = false
     var hasSystem = false
     var uasId: String?
+    // Basic ID byte 1 high nibble: 1 = serial number, 2 = CAA/FAA registration,
+    // 3 = UTM-assigned UUID, 4 = session ID.
+    var idType: Int?
     var lat: Double?
     var lon: Double?
     var altGeo: Double?
@@ -50,7 +53,18 @@ struct WSWOdidResult {
         r.hasBasicId = other.hasBasicId || hasBasicId
         r.hasLocation = other.hasLocation || hasLocation
         r.hasSystem = other.hasSystem || hasSystem
-        r.uasId = other.uasId ?? uasId
+        // A Pack can carry several Basic IDs (serial + registration): keep the
+        // best-ranked one, not the last. Lower rank wins; serial number first.
+        // Mirrors OdidParser.kt Result.mergedId.
+        let keepThis = hasBasicId && uasId != nil && other.hasBasicId &&
+            (other.uasId == nil || WSWOdidParser.idTypeRank(other.idType) > WSWOdidParser.idTypeRank(idType))
+        if keepThis {
+            r.uasId = uasId
+            r.idType = idType
+        } else {
+            r.uasId = other.uasId ?? uasId
+            r.idType = other.uasId != nil ? other.idType : idType
+        }
         r.lat = other.lat ?? lat
         r.lon = other.lon ?? lon
         r.altGeo = other.altGeo ?? altGeo
@@ -90,6 +104,19 @@ enum WSWOdidParser {
     static let vspeedMaxValidMps = 62.0
     static let msgPack = 0xF
 
+    // Which Basic ID wins when one Pack carries several. Mirrors idTypeRank in
+    // odidParser.ts / OdidParser.kt.
+    static func idTypeRank(_ idType: Int?) -> Int {
+        guard let idType = idType else { return 4 }
+        switch idType {
+        case 1: return 0 // serial number
+        case 2: return 1 // CAA / FAA registration
+        case 3: return 2 // UTM-assigned UUID
+        case 4: return 3 // specific session ID
+        default: return 4
+        }
+    }
+
     /// Entry point: full service-data payload = [app_code 0x0D][counter][message(s)].
     static func parseServiceData(_ bytes: [UInt8]?) -> WSWOdidResult? {
         guard let bytes = bytes, bytes.count >= 27 else { return nil }
@@ -127,6 +154,7 @@ enum WSWOdidParser {
         r.msgType = msgType
         r.hasBasicId = true
         r.uasId = uasId
+        r.idType = msg.count > 1 ? (Int(msg[1]) >> 4) & 0x0F : nil
         return r
     }
 

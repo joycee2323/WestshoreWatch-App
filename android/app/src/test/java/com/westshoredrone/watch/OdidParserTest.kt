@@ -163,6 +163,23 @@ class OdidParserTest {
         assertEquals("BBBB", parse(pack(basicId("AAAA", 1), basicId("BBBB", 1), location())).uasId)
     }
 
+    // Shared Basic ID priority vectors (test/vectors/basic_id_priority_vectors.txt);
+    // the same file is read by test/odidParser.test.mjs.
+    @Test
+    fun basicIdPriorityVectors() {
+        val f = listOf("../../test/vectors/basic_id_priority_vectors.txt", "test/vectors/basic_id_priority_vectors.txt")
+            .map { java.io.File(it) }.first { it.exists() }
+        val lines = f.readLines().filter { it.isNotBlank() }
+        assertEquals(10, lines.size)
+        for (line in lines) {
+            val c = line.trim().split(';')
+            val r = parse(hex(c[1]))
+            assertEquals(c[0], c[2], r.uasId)
+            assertEquals(c[0], c[3].toInt(), r.idType)
+            assertEquals(c[0], c[4] == "1", r.hasLocation)
+        }
+    }
+
     // ── Relay format 2: vectors generated from the firmware (test/vectors/README.md).
     // The same file is read by test/relayFormat.test.mjs.
     private data class Vec(

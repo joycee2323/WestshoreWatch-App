@@ -64,6 +64,15 @@ module.exports = {
     // Android Auto config plugin module (see header comment).
     'plugins/withAndroidAuto.js',
   ],
+  // The iOS native module's sources. withBleScanner.js copies them into the
+  // generated ios/ at prebuild, but @expo/fingerprint only hashes the plugin's
+  // JS module, never the files it copies. Without this, a Swift / ObjC edit
+  // leaves the iOS runtime unchanged and new builds would receive OTAs meant
+  // for the old native code (verified 2026-11-30: a Swift edit alone kept the
+  // same iOS fingerprint).
+  extraSources: [
+    { type: 'dir', filePath: 'plugins/ios', reasons: ['iosBleScannerNativeSources'] },
+  ],
   fileHookTransform: (source, chunk, isEndOfFile, encoding) => {
     if (source.type === 'contents' && source.id === 'expoConfig' && chunk != null) {
       return stripAndroidOnlyPlugins(typeof chunk === 'string' ? chunk : chunk.toString(encoding || 'utf8'));

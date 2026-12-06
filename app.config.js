@@ -1,7 +1,7 @@
 // Single source of truth for the marketing version string, referenced by
 // both `expo.version` and `android.runtimeVersion` below — keeps them from
 // drifting apart the way version/buildNumber once did (see git log).
-const version = '1.2.5';
+const version = '1.3.1';
 
 module.exports = ({ config }) => ({
   expo: {
@@ -69,7 +69,7 @@ module.exports = ({ config }) => ({
     ios: {
       supportsTablet: true,
       bundleIdentifier: 'com.westshoredrone.watch',
-      buildNumber: '28',
+      buildNumber: '29',
       runtimeVersion: { policy: 'fingerprint' },
       config: {
         usesNonExemptEncryption: false,
@@ -107,7 +107,7 @@ module.exports = ({ config }) => ({
       // uses the gradle value. We still keep these aligned to prevent
       // future confusion when someone greps app.config.js for "what
       // version is shipping".
-      versionCode: 43,
+      versionCode: 46,
       // FCM credentials for push delivery. android/ is committed (bare),
       // so EAS does not run prebuild and this field is used only by a local
       // `expo prebuild`; the Google Services Gradle plugin reads
