@@ -6,6 +6,7 @@ import {
 import { WebView, WebViewNavigation } from 'react-native-webview';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as SecureStore from 'expo-secure-store';
+import { buildDashboardHandoffUrl } from '../utils/dashboardHandoff';
 
 const COLORS = {
   bg: '#0a0a0f',
@@ -30,10 +31,10 @@ export default function AdminWebScreen({ url, title, onDone }: Props) {
   const loadTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    // Pass token as URL param — much more reliable than localStorage injection
+    // Hand the login to the dashboard in the URL fragment (never sent to the
+    // server or logged) — more reliable than localStorage injection.
     SecureStore.getItemAsync('auth_token').then(token => {
-      const separator = url.includes('?') ? '&' : '?';
-      setFullUrl(token ? `${url}${separator}app_token=${token}` : url);
+      setFullUrl(buildDashboardHandoffUrl(url, token));
     });
     loadTimer.current = setTimeout(() => setLoading(false), 15000);
     return () => { if (loadTimer.current) clearTimeout(loadTimer.current); };

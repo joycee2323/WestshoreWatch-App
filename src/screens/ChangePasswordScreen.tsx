@@ -6,6 +6,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { api } from '../services/api';
+import { useAuthStore } from '../store/authStore';
 
 const COLORS = {
   bg: '#0a0a0f',
@@ -42,7 +43,12 @@ export default function ChangePasswordScreen({ onDone }: { onDone: () => void })
     }
     setLoading(true);
     try {
-      await api.changePassword(current, next);
+      const res = await api.changePassword(current, next);
+      // The server revokes all older sessions on a password change and returns
+      // a fresh token for this device; keep it so we aren't signed out.
+      if (res && typeof res.token === 'string' && res.token) {
+        await useAuthStore.getState().adoptToken(res.token);
+      }
       Alert.alert('Success', 'Password updated successfully.', [
         { text: 'OK', onPress: onDone },
       ]);

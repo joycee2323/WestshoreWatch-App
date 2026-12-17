@@ -12,6 +12,7 @@ interface AuthStore {
   login: (email: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
   loadToken: () => Promise<void>;
+  adoptToken: (token: string) => Promise<void>;
 }
 
 export const useAuthStore = create<AuthStore>((set) => ({
@@ -48,6 +49,15 @@ export const useAuthStore = create<AuthStore>((set) => ({
     void configureNativeUpload(res.token);
     void fetchNodeRegistry();
     void registerForPushNotifications();
+  },
+
+  // Swap in a fresh JWT without signing out — used after a password change,
+  // because the server revokes every older token for that user and returns a
+  // new one for the device that made the change.
+  adoptToken: async (token) => {
+    await SecureStore.setItemAsync('auth_token', token);
+    set({ token });
+    void configureNativeUpload(token);
   },
 
   logout: async () => {

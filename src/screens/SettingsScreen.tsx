@@ -21,6 +21,7 @@ import { getLastRegistrationStatus, registerForPushNotifications } from '../serv
 import { getWatchdogStats } from '../services/bleScanner';
 import { enrollPairedWatch } from '../services/wearEnrollment';
 import { WearBridge } from '../native/WearBridge';
+import { buildDashboardHandoffUrl } from '../utils/dashboardHandoff';
 
 // Hardcoded fallback if /api/docs/manual-url is unreachable. Kept in sync
 // with the backend route (src/routes/docs.js) — both must point at the
@@ -185,7 +186,8 @@ export default function SettingsScreen() {
     const base = isSuperAdmin
       ? 'https://watch.westshoredrone.com/admin'
       : 'https://watch.westshoredrone.com/org';
-    const url = token ? `${base}?app_token=${token}&_t=${Date.now()}` : base;
+    // Token in the URL fragment (not sent to the server); _t busts the page cache.
+    const url = buildDashboardHandoffUrl(`${base}?_t=${Date.now()}`, token);
     Linking.openURL(url);
   };
 

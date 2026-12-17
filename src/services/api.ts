@@ -376,12 +376,6 @@ export const api = {
   buyCredits: (quantity: number, paymentMethodId: string) =>
     request('POST', '/billing/buy-credits', { quantity, payment_method_id: paymentMethodId }),
 
-  // Export
-  exportCsvUrl: async (deploymentId: string) => {
-    const token = await getToken();
-    return `${BASE}/export/${deploymentId}/csv?token=${token}`;
-  },
-
   // Docs (public — no auth required)
   getManualUrl: () => request('GET', '/docs/manual-url'),
 
